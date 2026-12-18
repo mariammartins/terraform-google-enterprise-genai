@@ -14,7 +14,7 @@ The deployment uses the `production` environment of Business Unit 1. The followi
 </tr>
 <tr>
 <td><a href="https://github.com/terraform-google-modules/terraform-example-foundation/tree/main/1-org">1-org</a></td>
-<td>Adds the ingress rule for the service project to the VPC Service Controls perimeter.</td>
+<td>Adds the ingress and egress rules for the service project to the VPC Service Controls perimeter.</td>
 </tr>
 <tr>
 <td><span style="white-space: nowrap;">bu1-example-app</span></td>
@@ -101,7 +101,6 @@ To run the commands described in this document, install the following:
 
 - [Google Cloud SDK](https://cloud.google.com/sdk/install) version 487.0.0 or later
 - [Terraform](https://www.terraform.io/downloads.html) version 1.6 or later
-- [Docker](https://docs.docker.com/engine/install/)
 - [Python](https://www.python.org/downloads/) version 3.12 or later
 - [uv](https://docs.astral.sh/uv/) for Python dependency management
 - [jq](https://jqlang.github.io/jq/download/) version 1.6 or later
@@ -119,11 +118,13 @@ Also make sure that you've done the following:
   go run main.go -tfvars_file=global.tfvars -disable_prompt
   ```
 
-1. Granted your user the `roles/iam.serviceAccountUser` role on the following [Terraform service accounts](https://github.com/terraform-google-modules/terraform-example-foundation/blob/main/docs/GLOSSARY.md#terraform-service-account) in the Foundation [seed project](https://github.com/terraform-google-modules/terraform-example-foundation/blob/main/docs/GLOSSARY.md#seed-project):
+1. Granted your user the `roles/iam.serviceAccountTokenCreator` role (to allow service account impersonation) on the following [Terraform service accounts](https://github.com/terraform-google-modules/terraform-example-foundation/blob/main/docs/GLOSSARY.md#terraform-service-account):
    - `sa-terraform-bootstrap@<SEED_PROJECT_ID>.iam.gserviceaccount.com`
+   - `sa-terraform-org@<SEED_PROJECT_ID>.iam.gserviceaccount.com`
    - `sa-terraform-env@<SEED_PROJECT_ID>.iam.gserviceaccount.com`
    - `sa-terraform-net@<SEED_PROJECT_ID>.iam.gserviceaccount.com`
    - `sa-terraform-proj@<SEED_PROJECT_ID>.iam.gserviceaccount.com`
+   - `sa-tf-bu1-example-app@<INFRA_PIPELINE_PROJECT_ID>.iam.gserviceaccount.com` (in the BU1 application infrastructure pipeline project)
 
 1. Authenticated the Google Cloud SDK and configured Application Default Credentials (ADC):
 
@@ -153,65 +154,10 @@ Unless stated otherwise, run the commands in this document from the parent direc
 
 By default, this deployment uses self-signed certificates (`tls_mode = "self_signed"`), so no public domain or public Cloud DNS zone is required. Terraform creates a private Certificate Authority (CA), issues the certificate for the private domain (`mcp.mortgage.internal`), and configures a Certificate Manager `TrustConfig` so that Agent Gateway trusts the Internal Load Balancer.
 
-To use Google-managed public certificates validated with DNS-01 instead:
+To use Google-managed public certificates validated with DNS-01 (`tls_mode = "public_ca"`) instead:
 
 - **Without enforced VPC-SC on `dns.googleapis.com`:** Set `tls_mode = "public_ca"` and provide a public `dns_zone_domain` and `dns_zone_name` inside the GenAI Agent service project.
-- **With enforced VPC-SC (Foundation v8 default):** Cloud DNS blocks creating public managed zones inside any project in a VPC-SC perimeter (`DENIED_BY_SERVICE`), so `modules/dns` cannot look up a public zone inside the GenAI Agent service project. Instead, host your public DNS zone **outside** the VPC-SC perimeter (or at your registrar) and create the regional Google-managed certificate inside the GenAI Agent service project after `4-projects` creates it:
-
-  1. Export the GenAI Agent project ID and application pipeline service account, then create a regional DNS authorization (`PER_PROJECT_RECORD`) and print the `_acme-challenge` `CNAME` record:
-
-     ```bash
-     export GENAI_PROJECT_ID=$(terraform -chdir="gcp-projects/business_unit_1/production" output -raw genai_agent_project_id)
-     export APP_INFRA_SA=$(terraform -chdir="gcp-projects/business_unit_1/shared" output -json terraform_service_accounts | jq -r '.["bu1-example-app"]')
-     export REGION=$(terraform -chdir="gcp-projects/business_unit_1/shared" output -raw default_region)
-     export PUBLIC_DOMAIN="<YOUR_PUBLIC_DOMAIN>"  # e.g. example.com
-
-     gcloud certificate-manager dns-authorizations create mcp-auth-regional \
-       --project="${GENAI_PROJECT_ID}" \
-       --location="${REGION}" \
-       --domain="mcp.${PUBLIC_DOMAIN}" \
-       --type=PER_PROJECT_RECORD \
-       --impersonate-service-account="${APP_INFRA_SA}"
-
-     gcloud certificate-manager dns-authorizations describe mcp-auth-regional \
-       --project="${GENAI_PROJECT_ID}" \
-       --location="${REGION}" \
-       --format="yaml(dnsResourceRecord)" \
-       --impersonate-service-account="${APP_INFRA_SA}"
-     ```
-
-  1. Add that single `CNAME` record (`name` → `data`, TTL `300`) in your external public DNS zone (outside the VPC-SC perimeter). No cross-project IAM permissions or VPC-SC changes are required.
-
-  1. Create the regional Google-managed certificate and wait until `managed.state` becomes `ACTIVE`:
-
-     ```bash
-     gcloud certificate-manager certificates create mcp-public-cert \
-       --project="${GENAI_PROJECT_ID}" \
-       --location="${REGION}" \
-       --domains="mcp.${PUBLIC_DOMAIN},*.mcp.${PUBLIC_DOMAIN}" \
-       --dns-authorizations="mcp-auth-regional" \
-       --impersonate-service-account="${APP_INFRA_SA}"
-
-     gcloud certificate-manager certificates describe mcp-public-cert \
-       --project="${GENAI_PROJECT_ID}" \
-       --location="${REGION}" \
-       --format="yaml(managed.state,managed.authorizationAttemptInfo)" \
-       --impersonate-service-account="${APP_INFRA_SA}"
-     ```
-
-  1. In `bu1-example-app/business_unit_1/production/main.tf`, pass the certificate ID via `mcp_ssl_certificate_id` (leaving `dns_zone_domain` and `dns_zone_name` as `null` so `module.certificates` and `module.dns` are bypassed):
-
-     ```hcl
-     tls_mode               = "public_ca"
-     dns_zone_domain        = null
-     dns_zone_name          = null
-     mcp_ssl_certificate_id = "projects/${local.genai_agent_project_id}/locations/${coalesce(var.instance_region, local.default_region)}/certificates/mcp-public-cert"
-
-     mcp_internal_dns_zone = {
-       name        = "mcp-server-internal"
-       base_domain = "<YOUR_PUBLIC_DOMAIN>."
-     }
-     ```
+- **With enforced VPC-SC (`enforce_vpcsc = true`):** Cloud DNS blocks creating public managed zones inside any project in a VPC-SC perimeter (`DENIED_BY_SERVICE`). Follow [Configure a Google-managed public certificate (Optional)](#configure-a-google-managed-public-certificate-optional) after `4-projects` creates the GenAI Agent service project.
 
 > **Note:** Choose `self_signed` or `public_ca` on initial deployment. Switching `tls_mode` in place on an existing deployment forces recreation of `google_network_services_agent_connectivity_template`, which is blocked while `google_network_services_agent_gateway` still references it.
 
@@ -424,7 +370,7 @@ output "genai_agent_project_number" {
   echo "NCC Hub project number = ${NCC_HUB_PROJECT_NUMBER}"
   ```
 
-1. Add the `genai_agent_private_workerpool_deployment` and `genai_agent_ncc_spoke_attachment` rules to both `ingress_policies_map` and `ingress_policies_dry_run_map` in `gcp-org/envs/shared/terraform.tfvars`. Replace `SERVICE_PROJECT_NUMBER`, `CICD_PROJECT_NUMBER`, and `NCC_HUB_PROJECT_NUMBER` with the values from the previous step.
+1. Add the `genai_agent_private_workerpool_deployment` and `genai_agent_ncc_spoke_attachment` rules to both `ingress_policies_map` and `ingress_policies_dry_run_map` in `gcp-org/envs/shared/terraform.tfvars`. Merge these entries into your existing maps rather than overwriting them, and replace `SERVICE_PROJECT_NUMBER`, `CICD_PROJECT_NUMBER`, and `NCC_HUB_PROJECT_NUMBER` with the values from the previous step.
 
 ```hcl
 ingress_policies_map = {
@@ -492,7 +438,7 @@ ingress_policies_map = {
 }
 ```
 
-1. Add the `genai_agent_cloudbuild_worker_pool` rule to both `egress_policies_map` and `egress_policies_dry_run_map` in `gcp-org/envs/shared/terraform.tfvars` so that `gcloud builds submit` in the GenAI Agent service project can run on the Foundation's Cloud Build Private Worker Pool inside `CICD_PROJECT_NUMBER`:
+1. Add the `genai_agent_cloudbuild_worker_pool` rule to both `egress_policies_map` and `egress_policies_dry_run_map` in `gcp-org/envs/shared/terraform.tfvars` (merging it into your existing maps rather than overwriting them) so that `gcloud builds submit` in the GenAI Agent service project can run on the Foundation's Cloud Build Private Worker Pool inside `CICD_PROJECT_NUMBER`:
 
 ```hcl
 egress_policies_map = {
@@ -518,6 +464,67 @@ egress_policies_map = {
     }
   }
 }
+```
+
+### Configure a Google-managed public certificate (Optional)
+
+Skip this section if you are using the default self-signed certificates (`tls_mode = "self_signed"`).
+
+If you want Google-managed public certificates (`tls_mode = "public_ca"`) under enforced VPC-SC (`enforce_vpcsc = true`), host your public DNS zone **outside** the VPC-SC perimeter (or at your registrar) and run these steps **after `4-projects` creates the GenAI Agent service project** and **before deploying `bu1-example-app`**:
+
+1. Export the GenAI Agent project ID, region, and application pipeline service account, then create a regional DNS authorization (`PER_PROJECT_RECORD`) and print the `_acme-challenge` `CNAME` record:
+
+  ```bash
+  export GENAI_PROJECT_ID=$(terraform -chdir="gcp-projects/business_unit_1/production" output -raw genai_agent_project_id)
+  export APP_INFRA_SA=$(terraform -chdir="gcp-projects/business_unit_1/shared" output -json terraform_service_accounts | jq -r '.["bu1-example-app"]')
+  export REGION=$(terraform -chdir="gcp-projects/business_unit_1/shared" output -raw default_region)
+  export PUBLIC_DOMAIN="<YOUR_PUBLIC_DOMAIN>"  # e.g. example.com
+
+  gcloud certificate-manager dns-authorizations create mcp-auth-regional \
+    --project="${GENAI_PROJECT_ID}" \
+    --location="${REGION}" \
+    --domain="mcp.${PUBLIC_DOMAIN}" \
+    --type=PER_PROJECT_RECORD \
+    --impersonate-service-account="${APP_INFRA_SA}"
+
+  gcloud certificate-manager dns-authorizations describe mcp-auth-regional \
+    --project="${GENAI_PROJECT_ID}" \
+    --location="${REGION}" \
+    --format="yaml(dnsResourceRecord)" \
+    --impersonate-service-account="${APP_INFRA_SA}"
+  ```
+
+1. Add that single `CNAME` record (`name` → `data`, TTL `300`) in your external public DNS zone (outside the VPC-SC perimeter). No cross-project IAM permissions or VPC-SC changes are required.
+
+1. Create the regional Google-managed certificate and wait until `managed.state` becomes `ACTIVE`:
+
+  ```bash
+  gcloud certificate-manager certificates create mcp-public-cert \
+    --project="${GENAI_PROJECT_ID}" \
+    --location="${REGION}" \
+    --domains="mcp.${PUBLIC_DOMAIN},*.mcp.${PUBLIC_DOMAIN}" \
+    --dns-authorizations="mcp-auth-regional" \
+    --impersonate-service-account="${APP_INFRA_SA}"
+
+  gcloud certificate-manager certificates describe mcp-public-cert \
+    --project="${GENAI_PROJECT_ID}" \
+    --location="${REGION}" \
+    --format="yaml(managed.state,managed.authorizationAttemptInfo)" \
+    --impersonate-service-account="${APP_INFRA_SA}"
+  ```
+
+1. When you configure `module "mortgage_agent"` in `bu1-example-app/business_unit_1/production/main.tf` in the next section, replace the `tls_mode` and `mcp_internal_dns_zone` settings with the following (leaving `dns_zone_domain` and `dns_zone_name` as `null` so `module.certificates` and `module.dns` are bypassed):
+
+```hcl
+  tls_mode               = "public_ca"
+  dns_zone_domain        = null
+  dns_zone_name          = null
+  mcp_ssl_certificate_id = "projects/${local.genai_agent_project_id}/locations/${coalesce(var.instance_region, local.default_region)}/certificates/mcp-public-cert"
+
+  mcp_internal_dns_zone = {
+    name        = "mcp-server-internal"
+    base_domain = "<YOUR_PUBLIC_DOMAIN>."
+  }
 ```
 
 ### Add the Mortgage Agent module
@@ -683,6 +690,11 @@ output "artifact_registry_repository_id" {
   description = "The Artifact Registry repository ID (short name)"
   value       = module.mortgage_agent.artifact_registry_repository_id
 }
+
+output "mcp_internal_dns_domain" {
+  description = "Domain name (with trailing dot) of the MCP servers private DNS zone"
+  value       = module.mortgage_agent.mcp_internal_dns_domain
+}
 ```
 
 ## Deploying with Cloud Build
@@ -691,7 +703,7 @@ output "artifact_registry_repository_id" {
 
 The following steps deploy the infrastructure through the Foundation CI/CD pipelines. In each repository, a push to the `plan` branch runs `terraform plan`, and a push to the `production` branch runs `terraform apply`. Review the plan build before you merge to `production`, and wait for the apply build to finish before you continue to the next step.
 
-1. Commit the changes described in [Create the GenAI Agent service project](#create-the-genai-agent-service-project) and push the `plan` branch of `gcp-projects`:
+1. Make and commit the changes described in [Create the GenAI Agent service project](#create-the-genai-agent-service-project) and push the `plan` branch of `gcp-projects`:
 
   ```bash
   cd gcp-projects
@@ -712,7 +724,7 @@ The following steps deploy the infrastructure through the Foundation CI/CD pipel
   cd ..
   ```
 
-1. Commit the changes described in [Configure the VPC Service Controls rules](#configure-the-vpc-service-controls-rules) and push the `plan` branch of `gcp-org`:
+1. Make and commit the changes described in [Configure the VPC Service Controls rules](#configure-the-vpc-service-controls-rules) and push the `plan` branch of `gcp-org`:
 
   ```bash
   cd gcp-org
@@ -790,6 +802,8 @@ The following steps deploy the infrastructure through the Foundation CI/CD pipel
   git checkout plan || git checkout -b plan
   cd ..
   ```
+
+1. (Optional) If you want to use a Google-managed public certificate instead of self-signed certificates, complete [Configure a Google-managed public certificate (Optional)](#configure-a-google-managed-public-certificate-optional).
 
 1. Make the changes described in [Add the Mortgage Agent module](#add-the-mortgage-agent-module).
 
@@ -882,6 +896,8 @@ The following steps deploy the infrastructure without using Cloud Build. Run the
     --billing-project="${SEED_PROJECT_ID}"
   ```
 
+1. (Optional) If you want to use a Google-managed public certificate instead of self-signed certificates, complete [Configure a Google-managed public certificate (Optional)](#configure-a-google-managed-public-certificate-optional).
+
 1. Make the changes described in [Add the Mortgage Agent module](#add-the-mortgage-agent-module).
 
 1. Apply the `production` environment of `bu1-example-app`:
@@ -915,9 +931,9 @@ The following steps apply to both deployment methods. Run all of them in the sam
 1. Run `terraform output` to get the values used by the workload deployment and configure service account impersonation using the `bu1-example-app` Terraform service account (`sa-tf-bu1-example-app`). Under enforced VPC-SC, this ensures `gcloud`, `grant_agent_mcp_egress.sh`, and `deploy_agent.py` run with the least-privilege Foundation service account and an ADC quota project inside the perimeter:
 
   ```bash
+  # Read Foundation outputs before enabling app-infra SA impersonation
+  terraform -chdir="gcp-projects/business_unit_1/shared" init
   export APP_INFRA_SA=$(terraform -chdir="gcp-projects/business_unit_1/shared" output -json terraform_service_accounts | jq -r '.["bu1-example-app"]')
-  export GOOGLE_IMPERSONATE_SERVICE_ACCOUNT="${APP_INFRA_SA}"
-  export CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT="${APP_INFRA_SA}"
 
   terraform -chdir="gcp-projects/business_unit_1/production" init
   export PROJECT_ID=$(terraform -chdir="gcp-projects/business_unit_1/production" output -raw genai_agent_project_id)
@@ -927,6 +943,13 @@ The following steps apply to both deployment methods. Run all of them in the sam
   terraform -chdir="gcp-bootstrap/envs/shared" init
   export WORKER_POOL=$(terraform -chdir="gcp-bootstrap/envs/shared" output -raw cloud_build_private_worker_pool_id)
 
+  # Point local ADC quota project inside the VPC-SC perimeter for deploy_agent.py
+  gcloud auth application-default set-quota-project "${PROJECT_ID}"
+
+  # Enable Foundation app-infra SA impersonation for bu1-example-app and workload commands
+  export GOOGLE_IMPERSONATE_SERVICE_ACCOUNT="${APP_INFRA_SA}"
+  export CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT="${APP_INFRA_SA}"
+
   terraform -chdir="bu1-example-app/business_unit_1/production" init
   export REGION=$(terraform -chdir="bu1-example-app/business_unit_1/production" output -raw region)
   export MCP_INVOKER_SA=$(terraform -chdir="bu1-example-app/business_unit_1/production" output -raw agent_mcp_invoker_email)
@@ -935,9 +958,6 @@ The following steps apply to both deployment methods. Run all of them in the sam
   export REPOSITORY_ID=$(terraform -chdir="bu1-example-app/business_unit_1/production" output -raw artifact_registry_repository_id)
   export MCP_BUILDER_SA_NAME=$(terraform -chdir="bu1-example-app/business_unit_1/production" output -raw mcp_builder_service_account_name)
   export MCP_INTERNAL_DNS_DOMAIN=$(terraform -chdir="bu1-example-app/business_unit_1/production" output -raw mcp_internal_dns_domain)
-
-  # Point local ADC quota project inside the VPC-SC perimeter for deploy_agent.py
-  gcloud auth application-default set-quota-project "${PROJECT_ID}"
 
   echo "app infra SA = ${APP_INFRA_SA}"
   echo "project ID = ${PROJECT_ID}"
@@ -1040,7 +1060,7 @@ Foundation organization policies, such as `iam.automaticIamGrantsForDefaultServi
 
 ### Grant egress policies per MCP server
 
-1. Grant unconditional access to the read-only MCP servers:
+1. (Optional) `deploy_agent.py` automatically grants unconditional access to `legacy-dms` and `income-verification` during agent creation. Run this command if you need to re-apply or customize those bindings:
 
   ```bash
   ./scripts/grant_agent_mcp_egress.sh \
@@ -1137,12 +1157,21 @@ After you change the configuration in `bu1-example-app/business_unit_1/productio
 
 ## Destroying the Mortgage Agent (Optional)
 
-1. Delete the Agent Runtime instance:
+If you are running these steps in a new shell session, re-export `APP_INFRA_SA`, `CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT`, `PROJECT_ID`, `REGION`, `BUCKET_NAME`, and `AGENT_ID` from [Retrieve the deployment outputs](#retrieve-the-deployment-outputs).
+
+1. Delete the Agent Runtime instance (required first so it releases its reference to `agent-gateway`):
 
   ```bash
   curl -X DELETE \
     -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+    -H "x-goog-user-project: ${PROJECT_ID}" \
     "https://${REGION}-aiplatform.googleapis.com/v1/projects/${PROJECT_ID}/locations/${REGION}/reasoningEngines/${AGENT_ID}?force=true"
+  ```
+
+1. Empty the MCP Cloud Build staging bucket so Terraform can delete it cleanly even when `bucket_force_destroy` is `false`:
+
+  ```bash
+  gcloud storage rm -r "gs://${BUCKET_NAME}/**" --billing-project="${PROJECT_ID}" || true
   ```
 
 1. Destroy the infrastructure with the method that you used to deploy it:
